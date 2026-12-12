@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Applicant Test</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header><h1 id="brand">Applicant Test</h1></header>
+
+<main>
+  <!-- Step 1: details -->
+  <section id="s-details" class="card">
+    <h2>Before you start</h2>
+    <p class="muted">Fill in your details. The test needs your camera and microphone. Each question has its own timer and moves on automatically when the time runs out.</p>
+    <div class="row">
+      <div><label for="name">Full name</label><input id="name" autocomplete="name"></div>
+      <div><label for="email">Email</label><input id="email" type="email" autocomplete="email"></div>
+      <div><label for="phone">Phone</label><input id="phone" type="tel" autocomplete="tel"></div>
+      <div><label for="role">Role</label><select id="role"></select></div>
+      <div><label for="level">Level</label><select id="level"></select></div>
+    </div>
+    <label class="opt" style="margin-top:18px">
+      <input type="checkbox" id="consent">
+      <span>I agree that my camera and microphone will be monitored during this test, that a camera picture will be saved every few seconds, and that sound, movement and switching tabs will be recorded as alerts for the hiring team.</span>
+    </label>
+    <button id="startBtn" style="margin-top:8px">Allow camera &amp; mic and start</button>
+    <div id="err" class="error"></div>
+  </section>
+
+  <!-- Step 2: quiz -->
+  <section id="s-quiz" class="card hidden">
+    <div class="qhead">
+      <span class="muted" id="qcount"></span>
+      <span class="timer" id="timer"></span>
+    </div>
+    <div class="bar"><div id="bar"></div></div>
+    <h2 id="qtext"></h2>
+    <div id="opts"></div>
+    <button id="nextBtn" style="margin-top:10px">Next</button>
+  </section>
+
+  <!-- Step 3: done -->
+  <section id="s-done" class="card center hidden">
+    <h2>Thank you!</h2>
+    <p class="muted">Your test has been submitted. The hiring team will contact you.</p>
+  </section>
+</main>
+
+<video id="cam" class="hidden" autoplay muted playsinline></video>
+<span id="rec" class="rec hidden">● Recording</span>
+
+<script src="config.js"></script>
+<script src="api.js"></script>
+<script>
+(function () {
+  const C = window.PORTAL_CONFIG;
+  const $ = (id) => document.getElementById(id);
+  $('brand').textContent = C.COMPANY_NAME + ' — Applicant Test';
+  document.title = C.COMPANY_NAME + ' Applicant Test';
+  $('role').innerHTML = '<option value="">Select role</option>' + C.ROLES.map(r => `<option>${esc(r)}</option>`).join('');
+  $('level').innerHTML = '<option value="">Select level</option>' + C.LEVELS.map(l => `<option>${esc(l)}</option>`).join('');
+
+  let stream, sessionId, questions = [], qi = 0, timerId, qStart, remaining;
+  let selected = '', finished = false;
+  const loops = [];
+  let saveChain = Promise.resolve();   // answers + alerts, saved in order
+  let shotChain = Promise.resolve();   // screenshots
+  const lastAlert = {};
+
+  function show(id) {
+    ['s-details', 's-quiz', 's-done'].forEach(s => $(s).classList.toggle('hidden', s !== id));
+  }
+
+  // queue a request; retry once on network failure
+  function queue(which, action, payload) {
+    const job = () => api(action, payload).catch(() => new Promise(r => setTimeout(r, 1500)).then(() => api(action, payload))).catch(() => {});
+    if (which === 'shot') shotChain = shotChain.then(job);
+    else saveChain = saveChain.then(job);
+  }
+
+  function alertEvent(type, detail) {
+    if (!sessionId || finished) return;
+    const t = Date.now();
+    if (lastAlert[type] && t - lastAlert[type] < C.ALERT_COOLDOWN_SEC * 1000) return;
+    lastAlert[type] = t;
+    const q = questions[qi];
+    queue('save', 'logAlert', { sessionId, type, detail: (detail || '') + (q ? ` (question ${qi + 1})` : '') });
+  }
+
+  /* ---------- start ---------- */
+  $('startBtn').onclick = async function () {
+    const d = { name: $('name').value.trim(), email: $('email').value.trim(), phone: $('phone').value.trim(), role: $('role').value, level: $('level').value };
+    $('err').textContent = '';
+    if (!d.name || !d.email || !d.phone || !d.role || !d.level) { $('err').textContent = 'Please fill in all fields.'; return; }
+    if (!/^\S+@\S+\.\S+$/.test(d.email)) { $('err').textContent = 'Please enter a valid email.'; return; }
+    if (!$('consent').checked) { $('err').textContent = 'Please tick the box to agree before starting.'; return; }
+
+    this.disabled = true;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 }, audio: true });
+    } catch (e) {
+      $('err').textContent = 'Camera and microphone access is required. Please allow both in your browser and try again.';
+      this.disabled = false; return;
+    }
+    try {
+      this.textContent = 'Loading test…';
+      const res = await api('startSession', d);
+      sessionId = res.sessionId; questions = res.questions;
+    } catch (e) {
+      $('err').textContent = e.message;
+      stream.getTracks().forEach(t => t.stop());
+      this.disabled = false; this.textContent = 'Allow camera & mic and start'; return;
+    }
+    $('cam').srcObject = stream;
+    $('cam').classList.remove('hidden'); $('rec').classList.remove('hidden');
+    startMonitoring();
+    window.addEventListener('beforeunload', warnLeave);
+    show('s-quiz');
+    renderQuestion();
+  };
+
+  function warnLeave(e) { if (!finished) { e.preventDefault(); e.returnValue = ''; } }
+
+  /* ---------- quiz ---------- */
+  function renderQuestion() {
+    const q = questions[qi];
+    selected = '';
+    $('qcount').textContent = `Question ${qi + 1} of ${questions.length}`;
+    $('qtext').textContent = q.question;
+    $('opts').innerHTML = q.options.map((o, i) => {
+      const L = 'ABCD'[i];
+      return `<label class="opt" data-l="${L}"><input type="radio" name="o" value="${L}"><span><b>${L}.</b> ${esc(o)}</span></label>`;
+    }).join('');
+    $('opts').querySelectorAll('input').forEach(inp => inp.onchange = () => {
+      selected = inp.value;
+      $('opts').querySelectorAll('.opt').forEach(l => l.classList.toggle('sel', l.dataset.l === selected));
+    });
+    $('nextBtn').textContent = qi === questions.length - 1 ? 'Submit test' : 'Next';
+    $('nextBtn').disabled = false;
+    qStart = Date.now(); remaining = q.seconds;
+    tick();
+    clearInterval(timerId);
+    timerId = setInterval(tick, 1000);
+  }
+
+  function tick() {
+    const q = questions[qi];
+    remaining = Math.max(0, q.seconds - Math.floor((Date.now() - qStart) / 1000));
+    const m = Math.floor(remaining / 60), s = remaining % 60;
+    $('timer').textContent = `${m}:${String(s).padStart(2, '0')}`;
+    $('timer').classList.toggle('low', remaining <= 5);
+    $('bar').style.width = (100 * remaining / q.seconds) + '%';
+    if (remaining <= 0) nextQuestion();
+  }
+
+  $('nextBtn').onclick = nextQuestion;
+
+  function nextQuestion() {
+    if (finished) return;
+    clearInterval(timerId);
+    $('nextBtn').disabled = true;
+    const q = questions[qi];
+    queue('save', 'submitAnswer', { sessionId, questionId: q.id, selected, timeTakenSec: Math.round((Date.now() - qStart) / 1000) });
+    qi++;
+    if (qi < questions.length) renderQuestion();
+    else finish('completed');
+  }
+
+  async function finish(status) {
+    finished = true;
+    clearInterval(timerId);
+    $('s-quiz').innerHTML = '<p class="center muted">Submitting your test… please keep this page open.</p>';
+    takeShot();
+    loops.forEach(clearInterval);
+    await saveChain;
+    await Promise.race([shotChain, new Promise(r => setTimeout(r, 8000))]);
+    await api('finishSession', { sessionId, status }).catch(() => {});
+    if (stream) stream.getTracks().forEach(t => t.stop());
+    $('cam').classList.add('hidden'); $('rec').classList.add('hidden');
+    window.removeEventListener('beforeunload', warnLeave);
+    show('s-done');
+  }
+
+  /* ---------- monitoring ---------- */
+  function takeShot() {
+    const v = $('cam');
+    if (!v.videoWidth) return;
+    const c = document.createElement('canvas');
+    c.width = 320; c.height = Math.round(320 * v.videoHeight / v.videoWidth);
+    c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+    queue('shot', 'uploadShot', { sessionId, image: c.toDataURL('image/jpeg', 0.6) });
+  }
+
+  function startMonitoring() {
+    // screenshots
+    setTimeout(takeShot, 2000);
+    loops.push(setInterval(takeShot, C.SCREENSHOT_INTERVAL_SEC * 1000));
+
+    // sound
+    try {
+      const ac = new (window.AudioContext || window.webkitAudioContext)();
+      const src = ac.createMediaStreamSource(stream);
+      const an = ac.createAnalyser(); an.fftSize = 2048;
+      src.connect(an);
+      const buf = new Uint8Array(an.fftSize);
+      let loud = 0;
+      loops.push(setInterval(() => {
+        an.getByteTimeDomainData(buf);
+        let sum = 0;
+        for (let i = 0; i < buf.length; i++) { const x = (buf[i] - 128) / 128; sum += x * x; }
+        const level = Math.min(100, Math.sqrt(sum / buf.length) * 300);
+        loud = level > C.SOUND_THRESHOLD ? loud + 1 : 0;
+        if (loud >= 3) { alertEvent('sound', `Sound detected (level ${Math.round(level)})`); loud = 0; }
+      }, 200));
+    } catch (e) { /* audio analysis not supported */ }
+
+    // movement
+    const mc = document.createElement('canvas'); mc.width = 64; mc.height = 48;
+    const mx = mc.getContext('2d', { willReadFrequently: true });
+    let prev = null, warm = 0;
+    loops.push(setInterval(() => {
+      const v = $('cam'); if (!v.videoWidth) return;
+      mx.drawImage(v, 0, 0, 64, 48);
+      const d = mx.getImageData(0, 0, 64, 48).data;
+      const g = new Uint8Array(64 * 48);
+      for (let i = 0; i < g.length; i++) g[i] = (d[i * 4] * 3 + d[i * 4 + 1] * 6 + d[i * 4 + 2]) / 10;
+      if (prev && ++warm > 4) {
+        let changed = 0;
+        for (let i = 0; i < g.length; i++) if (Math.abs(g[i] - prev[i]) > 30) changed++;
+        const pct = 100 * changed / g.length;
+        if (pct > C.MOTION_THRESHOLD_PERCENT) alertEvent('movement', `Large movement on camera (${Math.round(pct)}% changed)`);
+      }
+      prev = g;
+    }, 500));
+
+    // tab / window switching
+    document.addEventListener('visibilitychange', () => { if (document.hidden) alertEvent('tab-switch', 'Left the test tab'); });
+    window.addEventListener('blur', () => setTimeout(() => { if (!document.hidden) alertEvent('window-switch', 'Clicked outside the test window'); }, 300));
+
+    // camera or mic turned off
+    stream.getTracks().forEach(t => t.addEventListener('ended', () => alertEvent(t.kind + '-off', `${t.kind === 'video' ? 'Camera' : 'Microphone'} was turned off`)));
+  }
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Admin — Applicant Test</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1 id="brand">Admin</h1>
+  <div class="tabs hidden" id="tabs">
+    <button data-t="questions" class="on">Questions</button>
+    <button data-t="results">Results</button>
+    <button data-t="logout">Log out</button>
+  </div>
+</header>
+
+<main class="wide">
+  <!-- login -->
+  <section id="v-login" class="card" style="max-width:420px;margin:40px auto">
+    <h2>Admin login</h2>
+    <label for="pw">Password</label>
+    <input id="pw" type="password" autocomplete="current-password">
+    <button id="loginBtn" style="margin-top:14px">Log in</button>
+    <div id="loginErr" class="error"></div>
+  </section>
+
+  <!-- questions -->
+  <section id="v-questions" class="hidden">
+    <div class="card">
+      <h2>Add a question</h2>
+      <label for="qq">Question</label>
+      <textarea id="qq"></textarea>
+      <div class="row">
+        <div><label for="qa">Option A</label><input id="qa"></div>
+        <div><label for="qb">Option B</label><input id="qb"></div>
+        <div><label for="qc">Option C</label><input id="qc"></div>
+        <div><label for="qd">Option D</label><input id="qd"></div>
+      </div>
+      <div class="row4">
+        <div><label for="qcorrect">Correct answer</label><select id="qcorrect"><option value="">Select</option><option>A</option><option>B</option><option>C</option><option>D</option></select></div>
+        <div><label for="qrole">Role</label><select id="qrole"></select></div>
+        <div><label for="qlevel">Level</label><select id="qlevel"></select></div>
+        <div><label for="qsec">Seconds</label><input id="qsec" type="number" min="5" max="600" value="30"></div>
+      </div>
+      <button id="addBtn" style="margin-top:16px">Add question</button>
+      <div id="addErr" class="error"></div>
+    </div>
+
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+        <h2>Question bank <span class="muted" id="qtotal"></span></h2>
+        <div style="display:flex;gap:8px"><select id="fRole" style="width:auto"></select><select id="fLevel" style="width:auto"></select></div>
+      </div>
+      <table><thead><tr><th>Question</th><th>Answer</th><th>Role</th><th>Level</th><th>Sec</th><th></th></tr></thead><tbody id="qbody"></tbody></table>
+    </div>
+  </section>
+
+  <!-- results -->
+  <section id="v-results" class="hidden">
+    <div class="card" id="listCard">
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <h2>Applicants</h2><button class="secondary" id="refreshBtn">Refresh</button>
+      </div>
+      <table><thead><tr><th>Name</th><th>Role / Level</th><th>Score</th><th>Alerts</th><th>Status</th><th>Started</th></tr></thead><tbody id="sbody"></tbody></table>
+    </div>
+    <div id="detail" class="hidden"></div>
+  </section>
+</main>
+
+<script src="config.js"></script>
+<script src="api.js"></script>
+<script>
+(function () {
+  const C = window.PORTAL_CONFIG;
+  const $ = (id) => document.getElementById(id);
+  $('brand').textContent = C.COMPANY_NAME + ' — Test Admin';
+  let pw = sessionStorage.getItem('adminPw') || '';
+  let allQ = [], sessions = [];
+  const A = (action, p) => api(action, Object.assign({ password: pw }, p || {}));
+  const fmt = (t) => t ? new Date(t).toLocaleString() : '—';
+
+  const opts = (list, first) => (first ? `<option value="">${first}</option>` : '') + list.map(x => `<option>${esc(x)}</option>`).join('');
+  $('qrole').innerHTML = opts(C.ROLES); $('qlevel').innerHTML = opts(C.LEVELS);
+  $('fRole').innerHTML = opts(C.ROLES, 'All roles'); $('fLevel').innerHTML = opts(C.LEVELS, 'All levels');
+
+  function view(v) {
+    ['login', 'questions', 'results'].forEach(x => $('v-' + x).classList.toggle('hidden', x !== v));
+    document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.t === v));
+    $('tabs').classList.toggle('hidden', v === 'login');
+  }
+
+  async function login() {
+    $('loginErr').textContent = '';
+    try { await A('login'); sessionStorage.setItem('adminPw', pw); view('questions'); loadQuestions(); }
+    catch (e) { $('loginErr').textContent = e.message; sessionStorage.removeItem('adminPw'); view('login'); }
+  }
+  $('loginBtn').onclick = () => { pw = $('pw').value; login(); };
+  $('pw').onkeydown = (e) => { if (e.key === 'Enter') $('loginBtn').click(); };
+  if (pw) login();
+
+  document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => {
+    if (b.dataset.t === 'logout') { sessionStorage.removeItem('adminPw'); pw = ''; $('pw').value = ''; view('login'); return; }
+    view(b.dataset.t);
+    if (b.dataset.t === 'results') loadSessions(); else loadQuestions();
+  });
+
+  /* ---------- questions ---------- */
+  async function loadQuestions() {
+    $('qbody').innerHTML = '<tr><td colspan="6" class="muted">Loading…</td></tr>';
+    try { allQ = await A('listQuestions'); renderQuestions(); }
+    catch (e) { $('qbody').innerHTML = `<tr><td colspan="6" class="error">${esc(e.message)}</td></tr>`; }
+  }
+  function renderQuestions() {
+    const r = $('fRole').value, l = $('fLevel').value;
+    const list = allQ.filter(q => (!r || q.role === r) && (!l || q.level === l));
+    $('qtotal').textContent = `(${list.length})`;
+    $('qbody').innerHTML = list.length ? list.map(q => `<tr>
+      <td>${esc(q.question)}<div class="muted" style="font-size:13px">A. ${esc(q.optionA)} · B. ${esc(q.optionB)} · C. ${esc(q.optionC)} · D. ${esc(q.optionD)}</div></td>
+      <td><span class="pill ok">${esc(q.correct)}</span></td><td>${esc(q.role)}</td><td>${esc(q.level)}</td><td>${esc(q.seconds)}</td>
+      <td><button class="danger" data-del="${esc(q.id)}">Delete</button></td></tr>`).join('')
+      : '<tr><td colspan="6" class="muted">No questions yet. Add one above.</td></tr>';
+    $('qbody').querySelectorAll('[data-del]').forEach(b => b.onclick = async () => {
+      if (!confirm('Delete this question?')) return;
+      b.disabled = true;
+      try { await A('deleteQuestion', { id: b.dataset.del }); loadQuestions(); } catch (e) { alert(e.message); b.disabled = false; }
+    });
+  }
+  $('fRole').onchange = $('fLevel').onchange = renderQuestions;
+
+  $('addBtn').onclick = async function () {
+    const q = { question: $('qq').value, optionA: $('qa').value, optionB: $('qb').value, optionC: $('qc').value, optionD: $('qd').value,
+      correct: $('qcorrect').value, role: $('qrole').value, level: $('qlevel').value, seconds: $('qsec').value };
+    $('addErr').textContent = '';
+    if (![q.question, q.optionA, q.optionB, q.optionC, q.optionD].every(s => s.trim())) { $('addErr').textContent = 'Fill in the question and all 4 options.'; return; }
+    if (!q.correct) { $('addErr').textContent = 'Choose the correct answer.'; return; }
+    this.disabled = true;
+    try {
+      await A('addQuestion', { question: q });
+      ['qq', 'qa', 'qb', 'qc', 'qd'].forEach(id => $(id).value = ''); $('qcorrect').value = '';
+      loadQuestions();
+    } catch (e) { $('addErr').textContent = e.message; }
+    this.disabled = false;
+  };
+
+  /* ---------- results ---------- */
+  async function loadSessions() {
+    $('detail').classList.add('hidden'); $('listCard').classList.remove('hidden');
+    $('sbody').innerHTML = '<tr><td colspan="6" class="muted">Loading…</td></tr>';
+    try { sessions = await A('listSessions'); } catch (e) { $('sbody').innerHTML = `<tr><td colspan="6" class="error">${esc(e.message)}</td></tr>`; return; }
+    $('sbody').innerHTML = sessions.length ? sessions.map((s, i) => {
+      const st = s.status === 'completed' ? 'ok' : 'warn';
+      const al = Number(s.alertCount) || 0;
+      return `<tr class="click" data-i="${i}">
+        <td><b>${esc(s.name)}</b><div class="muted" style="font-size:13px">${esc(s.email)} · ${esc(s.phone)}</div></td>
+        <td>${esc(s.role)}<div class="muted" style="font-size:13px">${esc(s.level)}</div></td>
+        <td>${s.score === '' ? '—' : esc(s.score) + ' / ' + esc(s.total)}</td>
+        <td><span class="pill ${al ? 'bad' : 'ok'}">${al}</span></td>
+        <td><span class="pill ${st}">${esc(s.status)}</span></td>
+        <td>${fmt(s.startedAt)}</td></tr>`;
+    }).join('') : '<tr><td colspan="6" class="muted">No applicants yet.</td></tr>';
+    $('sbody').querySelectorAll('tr.click').forEach(tr => tr.onclick = () => openSession(sessions[tr.dataset.i]));
+  }
+  $('refreshBtn').onclick = loadSessions;
+
+  async function openSession(s) {
+    $('listCard').classList.add('hidden');
+    const d = $('detail'); d.classList.remove('hidden');
+    d.innerHTML = '<div class="card muted">Loading results and screenshots…</div>';
+    let r;
+    try { r = await A('getSession', { sessionId: s.sessionId }); }
+    catch (e) { d.innerHTML = `<div class="card error">${esc(e.message)}</div>`; return; }
+    d.innerHTML = `
+      <div class="card">
+        <button class="secondary" id="backBtn">← All applicants</button>
+        <h2 style="margin-top:16px">${esc(s.name)}</h2>
+        <p class="muted">${esc(s.email)} · ${esc(s.phone)} · ${esc(s.role)} (${esc(s.level)})<br>
+        Started ${fmt(s.startedAt)} · Finished ${fmt(s.finishedAt)}</p>
+        <p><b>Score:</b> ${s.score === '' ? '—' : esc(s.score) + ' / ' + esc(s.total)} &nbsp; <b>Alerts:</b> ${r.alerts.length} &nbsp; <b>Status:</b> ${esc(s.status)}</p>
+      </div>
+      <div class="card"><h2>Answers</h2>
+        <table><thead><tr><th>#</th><th>Question</th><th>Given</th><th>Correct</th><th>Result</th><th>Time</th></tr></thead><tbody>
+        ${r.answers.map((a, i) => `<tr><td>${i + 1}</td><td>${esc(a.question)}</td>
+          <td>${esc(a.selected)}${a.options[a.selected] ? '. ' + esc(a.options[a.selected]) : ''}</td>
+          <td>${esc(a.correct)}${a.options[a.correct] ? '. ' + esc(a.options[a.correct]) : ''}</td>
+          <td><span class="pill ${a.isCorrect ? 'ok' : 'bad'}">${a.isCorrect ? 'Correct' : 'Wrong'}</span></td><td>${esc(a.timeTakenSec)}s</td></tr>`).join('') || '<tr><td colspan="6" class="muted">No answers saved.</td></tr>'}
+        </tbody></table></div>
+      <div class="card"><h2>Alerts</h2>
+        <table><thead><tr><th>Time</th><th>Type</th><th>Detail</th></tr></thead><tbody>
+        ${r.alerts.map(a => `<tr><td>${fmt(a.time)}</td><td><span class="pill warn">${esc(a.type)}</span></td><td>${esc(a.detail)}</td></tr>`).join('') || '<tr><td colspan="3" class="muted">No alerts.</td></tr>'}
+        </tbody></table></div>
+      <div class="card"><h2>Screenshots (${r.screenshots.length})</h2>
+        <div class="shots">${r.screenshots.map(x => `<figure>${x.image ? `<img src="${x.image}" alt="Camera screenshot">` : '<div class="muted">Missing</div>'}<figcaption>${fmt(x.time)}</figcaption></figure>`).join('') || '<p class="muted">No screenshots.</p>'}</div>
+      </div>`;
+    $('backBtn').onclick = () => { d.classList.add('hidden'); $('listCard').classList.remove('hidden'); };
+  }
+})();
+</script>
+</body>
+</html>
